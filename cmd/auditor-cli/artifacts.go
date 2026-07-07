@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
+
+	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 )
 
 const (
@@ -64,6 +70,9 @@ func validateCollectedArtifactLayout(artifactDir string, evidence EvidenceDocume
 	if len(signature) == 0 {
 		return fmt.Errorf("%s is empty", snapshotSigFile)
 	}
+	if err := validateSignatureArtifact(snapshotSigFile, signature, collection.Signature); err != nil {
+		return err
+	}
 	if _, err := os.Stat(filepath.Join(artifactDir, snapshotJSONFile)); err != nil {
 		return fmt.Errorf("read %s: %w", snapshotJSONFile, err)
 	}
@@ -86,8 +95,24 @@ func validateCollectedArtifactLayout(artifactDir string, evidence EvidenceDocume
 	if len(challengeSignature) == 0 {
 		return fmt.Errorf("%s is empty", challengeSnapshotSigFile)
 	}
+	if err := validateSignatureArtifact(challengeSnapshotSigFile, challengeSignature, collection.ChallengeSignature); err != nil {
+		return err
+	}
 	if _, err := os.Stat(filepath.Join(artifactDir, challengeSnapshotJSONFile)); err != nil {
 		return fmt.Errorf("read %s: %w", challengeSnapshotJSONFile, err)
+	}
+
+	if shouldVerifySnapshotSignatures(collection, evidence) {
+		pubKey, err := collectionProviderPubKey(collection)
+		if err != nil {
+			return err
+		}
+		if err := verifyProviderSignature(payload, signature, pubKey, evidence.Provider); err != nil {
+			return fmt.Errorf("%s: %w", snapshotSigFile, err)
+		}
+		if err := verifyProviderSignature(challengePayload, challengeSignature, pubKey, evidence.Provider); err != nil {
+			return fmt.Errorf("%s: %w", challengeSnapshotSigFile, err)
+		}
 	}
 
 	if collection.Provider != "" && collection.Provider != evidence.Provider {
@@ -107,4 +132,54 @@ func validateCollectedArtifactLayout(artifactDir string, evidence EvidenceDocume
 	}
 
 	return nil
+}
+
+func shouldVerifySnapshotSignatures(collection collectionArtifact, evidence EvidenceDocument) bool {
+	if collection.SignatureVerified {
+		return true
+	}
+	for _, check := range evidence.Checks {
+		if check.Name == "inventory_signature_valid" && check.Status == "pass" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func validateSignatureArtifact(file string, signature []byte, encoded string) error {
+	if encoded == "" {
+		return nil
+	}
+
+	expected, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return fmt.Errorf("decode %s signature from %s: %w", file, collectionFile, err)
+	}
+	if !bytes.Equal(signature, expected) {
+		return fmt.Errorf("%s mismatch between %s and %s", file, collectionFile, file)
+	}
+
+	return nil
+}
+
+func collectionProviderPubKey(collection collectionArtifact) (cryptotypes.PubKey, error) {
+	if collection.ProviderPubKey == "" {
+		return nil, fmt.Errorf("%s missing provider_pubkey; re-collect evidence with a current auditor-cli", collectionFile)
+	}
+	if collection.ProviderPubKeyType == "" {
+		return nil, fmt.Errorf("%s missing provider_pubkey_type; re-collect evidence with a current auditor-cli", collectionFile)
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(collection.ProviderPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("decode provider_pubkey from %s: %w", collectionFile, err)
+	}
+
+	switch {
+	case strings.Contains(collection.ProviderPubKeyType, "secp256k1.PubKey"):
+		return &secp256k1.PubKey{Key: raw}, nil
+	default:
+		return nil, fmt.Errorf("unsupported provider_pubkey_type %q", collection.ProviderPubKeyType)
+	}
 }

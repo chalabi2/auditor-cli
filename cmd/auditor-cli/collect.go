@@ -63,6 +63,8 @@ type collectionArtifact struct {
 	SignatureVerified     bool              `json:"signature_verified"`
 	SignatureSkipped      bool              `json:"signature_skipped,omitempty"`
 	ProviderPubKeyAddress string            `json:"provider_pubkey_address,omitempty"`
+	ProviderPubKeyType    string            `json:"provider_pubkey_type,omitempty"`
+	ProviderPubKey        string            `json:"provider_pubkey,omitempty"`
 	Payload               payloadSummary    `json:"payload"`
 	ChallengePayload      payloadSummary    `json:"challenge_payload"`
 	Checks                []EvidenceCheck   `json:"checks"`
@@ -269,6 +271,8 @@ func runCollect(cmd *cobra.Command, cfg collectConfig) error {
 		SignatureVerified:     committed.SignatureVerified && challenge.SignatureVerified,
 		SignatureSkipped:      committed.SignatureSkipped || challenge.SignatureSkipped,
 		ProviderPubKeyAddress: committed.ProviderPubKeyAddress,
+		ProviderPubKeyType:    providerPubKeyType(chainFacts.ProviderPubKey),
+		ProviderPubKey:        providerPubKeyRef(chainFacts.ProviderPubKey),
 		Payload:               summarizePayload(committed.Payload),
 		ChallengePayload:      summarizePayload(challenge.Payload),
 		Checks:                checks,

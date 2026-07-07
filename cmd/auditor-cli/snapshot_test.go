@@ -19,7 +19,7 @@ import (
 )
 
 func TestVerifySnapshotEnvelopeAndSignature(t *testing.T) {
-	priv := secp256k1.GenPrivKey()
+	priv := secp256k1.GenPrivKeyFromSecret([]byte("auditor-cli provider artifact fixture"))
 	provider := sdk.AccAddress(priv.PubKey().Address()).String()
 	nonce := []byte("12345678901234567890123456789012")
 
@@ -574,16 +574,43 @@ func validCollectConfig() collectConfig {
 }
 
 func writeCollectedEvidenceArtifact(t *testing.T, mutate func(*EvidenceDocument)) (string, string) {
+	return writeCollectedEvidenceArtifactWithOptions(t, mutate, false)
+}
+
+func writeSignedCollectedEvidenceArtifact(t *testing.T, mutate func(*EvidenceDocument)) (string, string) {
+	return writeCollectedEvidenceArtifactWithOptions(t, mutate, true)
+}
+
+func writeCollectedEvidenceArtifactWithOptions(t *testing.T, mutate func(*EvidenceDocument), signed bool) (string, string) {
 	t.Helper()
 
 	dir := t.TempDir()
+	provider := "akash1provider"
 	payload := []byte("canonical committed snapshot payload")
 	challengePayload := []byte("canonical challenge snapshot payload")
+	signature := []byte("signature")
+	challengeSignature := []byte("challenge-signature")
+	pubKeyAddress := ""
+	pubKeyType := ""
+	pubKey := ""
+	if signed {
+		priv := secp256k1.GenPrivKeyFromSecret([]byte("auditor-cli provider artifact fixture"))
+		provider = sdk.AccAddress(priv.PubKey().Address()).String()
+		var err error
+		signature, err = priv.Sign(payload)
+		require.NoError(t, err)
+		challengeSignature, err = priv.Sign(challengePayload)
+		require.NoError(t, err)
+		pubKeyAddress = provider
+		pubKeyType = providerPubKeyType(priv.PubKey())
+		pubKey = providerPubKeyRef(priv.PubKey())
+	}
 	payloadHash := sha256Ref(sha256Bytes(payload))
 	challengePayloadHash := sha256Ref(sha256Bytes(challengePayload))
 	nonce := []byte("12345678901234567890123456789012")
 
 	evidence := validEvidenceDocument()
+	evidence.Provider = provider
 	evidence.SnapshotHash = payloadHash
 	evidence.ChallengeSnapshotHash = challengePayloadHash
 	evidence.InventoryNonce = base64.StdEncoding.EncodeToString(nonce)
@@ -592,6 +619,9 @@ func writeCollectedEvidenceArtifact(t *testing.T, mutate func(*EvidenceDocument)
 	evidence.SustainedValidation.ProofRef = payloadHash
 	for idx := range evidence.Checks {
 		evidence.Checks[idx].ProofRef = payloadHash
+		if !signed && evidence.Checks[idx].Name == "inventory_signature_valid" {
+			evidence.Checks[idx].Status = "not_evaluated"
+		}
 	}
 	mutate(&evidence)
 
@@ -601,10 +631,10 @@ func writeCollectedEvidenceArtifact(t *testing.T, mutate func(*EvidenceDocument)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, evidenceHashFile), []byte(hash+"\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, nonceFile), nonce, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotPayloadFile), payload, 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotSigFile), []byte("signature"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotSigFile), signature, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotJSONFile), []byte("{}\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, challengeSnapshotPayloadFile), challengePayload, 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, challengeSnapshotSigFile), []byte("challenge-signature"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, challengeSnapshotSigFile), challengeSignature, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, challengeSnapshotJSONFile), []byte("{}\n"), 0o644))
 
 	collection := collectionArtifact{
@@ -619,9 +649,12 @@ func writeCollectedEvidenceArtifact(t *testing.T, mutate func(*EvidenceDocument)
 		CommittedSnapshotHash: payloadHash,
 		ChallengeSnapshotHash: challengePayloadHash,
 		InventoryNonce:        evidence.InventoryNonce,
-		Signature:             base64.StdEncoding.EncodeToString([]byte("signature")),
-		ChallengeSignature:    base64.StdEncoding.EncodeToString([]byte("challenge-signature")),
-		SignatureVerified:     true,
+		Signature:             base64.StdEncoding.EncodeToString(signature),
+		ChallengeSignature:    base64.StdEncoding.EncodeToString(challengeSignature),
+		SignatureVerified:     signed,
+		ProviderPubKeyAddress: pubKeyAddress,
+		ProviderPubKeyType:    pubKeyType,
+		ProviderPubKey:        pubKey,
 		Files: map[string]string{
 			"nonce":                      filepath.Join(dir, nonceFile),
 			"snapshot_payload":           filepath.Join(dir, snapshotPayloadFile),
