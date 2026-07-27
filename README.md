@@ -15,6 +15,7 @@ operator can run through the normal chain CLI or governance flow.
 - verifies the committed payload hash against the provider snapshot hash on-chain
 - queries the chain gRPC auth account for the provider public key
 - verifies the provider signature over both raw snapshot payloads
+- evaluates lease closure counts and provider-fault reasons against the current L3/L4 completion-rate parameters
 - writes raw artifacts plus a draft `akash.audit.evidence.v1` JSON document
 - verifies that `evidence.draft.json` is schema-valid canonical JSON and matches `evidence.draft.sha256`
 - compares a current evidence artifact against a baseline artifact
@@ -40,6 +41,13 @@ Collection requires the provider to have already posted a snapshot hash on-chain
 committed hash as `snapshot_hash` and the fresh challenge hash as `challenge_snapshot_hash`.
 `--software-binary-hash` is required and must use `sha256:<64-hex>` form so the draft evidence satisfies the
 strict evidence schema.
+
+Lease completion is recorded for every collection. It does not gate L1 or L2 evidence. For L3 and L4, the tool queries
+lease statistics over the tier's configured clean-history window and applies the current chain threshold. Tenant
+closures and insufficient-funds closures count as completed leases. Provider-initiated closure reasons count against
+the completion rate. The check is marked not applicable when the provider has fewer leases than
+`min_leases_for_completion_rate`, matching the chain prerequisite. `submit` refuses L3 or L4 evidence when this check
+failed, was not evaluated, or is missing.
 
 For local devnets with self-signed provider certificates, add `--provider-skip-tls-verify`. For plaintext test servers,
 add `--provider-insecure`.

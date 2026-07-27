@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"time"
+
+	marketv1 "pkg.akt.dev/go/node/market/v1"
 )
 
 type EvidenceDocument struct {
@@ -121,7 +124,7 @@ func buildEvidence(cfg collectConfig, committed *verifiedSnapshot, challenge *ve
 	}
 }
 
-func evidenceChecks(committed *verifiedSnapshot, challenge *verifiedSnapshot, chainFacts *chainFactsResult) []EvidenceCheck {
+func evidenceChecks(attestedTier string, committed *verifiedSnapshot, challenge *verifiedSnapshot, chainFacts *chainFactsResult) []EvidenceCheck {
 	if chainFacts == nil {
 		chainFacts = &chainFactsResult{}
 	}
@@ -134,6 +137,7 @@ func evidenceChecks(committed *verifiedSnapshot, challenge *verifiedSnapshot, ch
 	if !committed.SignatureVerified || !challenge.SignatureVerified {
 		signatureStatus = "not_evaluated"
 	}
+	leaseCompletionStatus, leaseCompletionDetails := evaluateLeaseCompletion(attestedTier, chainFacts)
 
 	checks := []EvidenceCheck{
 		{
@@ -156,10 +160,10 @@ func evidenceChecks(committed *verifiedSnapshot, challenge *verifiedSnapshot, ch
 		},
 		{
 			Name:       "lease_completion_sufficient",
-			Status:     "not_evaluated",
+			Status:     leaseCompletionStatus,
 			ProofRef:   snapshotRef,
 			ObservedAt: observedAt,
-			Details:    leaseStatsDetails(chainFacts),
+			Details:    leaseCompletionDetails,
 		},
 		{
 			Name:       "no_recent_slashing",
@@ -213,16 +217,91 @@ func evidenceChecks(committed *verifiedSnapshot, challenge *verifiedSnapshot, ch
 	return checks
 }
 
-func leaseStatsDetails(chainFacts *chainFactsResult) map[string]any {
+func evaluateLeaseCompletion(attestedTier string, chainFacts *chainFactsResult) (string, map[string]any) {
+	details := map[string]any{
+		"attested_tier": attestedTier,
+	}
 	if chainFacts == nil || !chainFacts.LeaseStatsObserved {
-		return nil
+		return leaseCompletionStatusForMissingFacts(attestedTier), details
 	}
 
-	return map[string]any{
-		"total_leases":            chainFacts.TotalLeases,
-		"completed_leases":        chainFacts.CompletedLeases,
-		"provider_faulted_leases": chainFacts.ProviderFaultedLeases,
+	stats := chainFacts.LeaseStats
+	details["total_leases"] = stats.GetTotalLeases()
+	details["completed_leases"] = stats.GetCompletedLeases()
+	details["tenant_closed_leases"] = stats.GetTenantClosedLeases()
+	details["insufficient_funds_leases"] = stats.GetInsufficientFundsLeases()
+	details["provider_faulted_leases"] = stats.GetProviderFaultedLeases()
+
+	var providerFaultReasonTotal uint64
+	for _, fault := range stats.GetProviderFaults() {
+		providerFaultReasonTotal += fault.GetCount()
+		details[leaseClosedReasonDetailKey(fault.GetReason())] = fault.GetCount()
 	}
+	reasonBreakdownComplete := providerFaultReasonTotal == stats.GetProviderFaultedLeases()
+	statsConsistent := stats.GetTotalLeases() == stats.GetCompletedLeases()+stats.GetProviderFaultedLeases()
+	details["provider_fault_reason_total"] = providerFaultReasonTotal
+	details["reason_breakdown_complete"] = reasonBreakdownComplete
+	details["stats_consistent"] = statsConsistent
+	if !chainFacts.LeaseStatsSince.IsZero() {
+		details["lease_stats_since"] = chainFacts.LeaseStatsSince.UTC().Format(time.RFC3339Nano)
+	}
+
+	if tierRank(attestedTier) < tierRank("L3") {
+		return "not_applicable", details
+	}
+	if !chainFacts.VerificationParamsObserved {
+		return "not_evaluated", details
+	}
+	if !chainFacts.LeaseStatsWindowObserved {
+		return "not_evaluated", details
+	}
+	if !statsConsistent || !reasonBreakdownComplete {
+		return "not_evaluated", details
+	}
+
+	params := chainFacts.VerificationParams
+	minimumLeases := params.GetMinLeasesForCompletionRate()
+	requiredBPS := params.GetMinLeaseCompletionBpsL3()
+	if tierRank(attestedTier) >= tierRank("L4") {
+		requiredBPS = params.GetMinLeaseCompletionBpsL4()
+	}
+	details["minimum_leases"] = minimumLeases
+	details["required_completion_bps"] = requiredBPS
+
+	total := stats.GetTotalLeases()
+	if total < uint64(minimumLeases) {
+		details["sample_threshold_met"] = false
+		return "not_applicable", details
+	}
+	details["sample_threshold_met"] = true
+
+	completed := stats.GetCompletedLeases()
+	completionBPS := uint64(0)
+	if total != 0 {
+		completionBPS = completed * 10000 / total
+	}
+	details["completion_bps"] = completionBPS
+	if completed*10000 < total*uint64(requiredBPS) {
+		return "fail", details
+	}
+
+	return "pass", details
+}
+
+func leaseCompletionStatusForMissingFacts(attestedTier string) string {
+	if tierRank(attestedTier) < tierRank("L3") {
+		return "not_applicable"
+	}
+
+	return "not_evaluated"
+}
+
+func leaseClosedReasonDetailKey(reason marketv1.LeaseClosedReason) string {
+	if name, ok := marketv1.LeaseClosedReason_name[int32(reason)]; ok {
+		return "provider_fault_" + name
+	}
+
+	return fmt.Sprintf("provider_fault_reason_%d", reason)
 }
 
 func statusFromObserved(ok bool) string {

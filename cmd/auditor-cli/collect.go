@@ -231,7 +231,7 @@ func runCollect(cmd *cobra.Command, cfg collectConfig) error {
 	}
 
 	collectedAt := time.Now().UTC()
-	checks := evidenceChecks(committed, challenge, chainFacts)
+	checks := evidenceChecks(cfg.attestedTier, committed, challenge, chainFacts)
 	warnings := append([]string(nil), chainFacts.Warnings...)
 
 	evidence := buildEvidence(cfg, committed, challenge, chainFacts, collectedAt, checks)

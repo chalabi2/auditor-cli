@@ -79,6 +79,63 @@ func TestSubmitCmdRejectsFailedEvidenceCheck(t *testing.T) {
 	require.ErrorContains(t, err, "attestation evidence contains a failed check")
 }
 
+func TestSubmitCmdRequiresLeaseCompletionEvidenceForL3(t *testing.T) {
+	dir, _ := writeEvidenceArtifactWithHash(t, func(evidence *EvidenceDocument) {
+		evidence.TargetTier = "L3"
+		evidence.AttestedTier = "L3"
+	})
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"submit", "--fee", "100uakt", "--deposit", "200uakt", dir})
+
+	err := root.Execute()
+	require.ErrorContains(t, err, "lease completion evidence is required for L3 attestation")
+}
+
+func TestSubmitCmdRejectsUnevaluatedLeaseCompletionForL4(t *testing.T) {
+	dir, _ := writeEvidenceArtifactWithHash(t, func(evidence *EvidenceDocument) {
+		evidence.TargetTier = "L4"
+		evidence.AttestedTier = "L4"
+		evidence.Checks = append(evidence.Checks, EvidenceCheck{
+			Name:     "lease_completion_sufficient",
+			Status:   "not_evaluated",
+			ProofRef: evidence.SnapshotHash,
+		})
+	})
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"submit", "--fee", "100uakt", "--deposit", "200uakt", dir})
+
+	err := root.Execute()
+	require.ErrorContains(t, err, "lease completion was not evaluated for L4 attestation")
+}
+
+func TestSubmitCmdAllowsSkippedLeaseCompletionForSmallSample(t *testing.T) {
+	dir, _ := writeEvidenceArtifactWithHash(t, func(evidence *EvidenceDocument) {
+		evidence.TargetTier = "L3"
+		evidence.AttestedTier = "L3"
+		evidence.Checks = append(evidence.Checks, EvidenceCheck{
+			Name:     "lease_completion_sufficient",
+			Status:   "not_applicable",
+			ProofRef: evidence.SnapshotHash,
+			Details: map[string]any{
+				"total_leases":         4,
+				"minimum_leases":       10,
+				"attested_tier":        "L3",
+				"sample_threshold_met": false,
+			},
+		})
+	})
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"submit", "--fee", "100uakt", "--deposit", "200uakt", dir})
+
+	require.NoError(t, root.Execute())
+}
+
 func TestSubmitCmdRejectsMismatchedProviderFlag(t *testing.T) {
 	dir, _ := writeVerifiedEvidenceArtifact(t)
 

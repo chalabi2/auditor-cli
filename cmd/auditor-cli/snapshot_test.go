@@ -16,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	inventoryv1 "pkg.akt.dev/go/inventory/v1"
+	marketv1 "pkg.akt.dev/go/node/market/v1"
+	verificationv1 "pkg.akt.dev/go/node/verification/v1"
 )
 
 func TestVerifySnapshotEnvelopeAndSignature(t *testing.T) {
@@ -430,26 +432,47 @@ func TestEvidenceChecksMapObservedChainFacts(t *testing.T) {
 		},
 	}
 	chainFacts := &chainFactsResult{
-		ProviderPubKeyAddress:  "akash1provider",
-		ProviderRegistered:     true,
-		ProviderBondObserved:   true,
-		ProviderBondSufficient: true,
-		SnapshotObserved:       true,
-		SnapshotHash:           payloadHash,
-		LeaseStatsObserved:     true,
-		TotalLeases:            10,
-		CompletedLeases:        9,
-		ProviderFaultedLeases:  1,
+		ProviderPubKeyAddress:    "akash1provider",
+		ProviderRegistered:       true,
+		ProviderBondObserved:     true,
+		ProviderBondSufficient:   true,
+		SnapshotObserved:         true,
+		SnapshotHash:             payloadHash,
+		LeaseStatsObserved:       true,
+		LeaseStatsWindowObserved: true,
+		LeaseStatsSince:          time.Unix(100, 0).UTC(),
+		LeaseStats: marketv1.ProviderLeaseStats{
+			TotalLeases:             100,
+			CompletedLeases:         98,
+			ProviderFaultedLeases:   2,
+			TenantClosedLeases:      90,
+			InsufficientFundsLeases: 8,
+			ProviderFaults: []marketv1.ProviderLeaseStatsByReason{
+				{Reason: marketv1.LeaseClosedReasonUnstable, Count: 1},
+				{Reason: marketv1.LeaseClosedReasonManifestTimeout, Count: 1},
+			},
+		},
+		VerificationParamsObserved: true,
+		VerificationParams: verificationv1.Params{
+			MinLeaseCompletionBpsL3:    9800,
+			MinLeaseCompletionBpsL4:    9900,
+			MinLeasesForCompletionRate: 10,
+		},
 	}
 
-	checks := evidenceChecks(committed, challenge, chainFacts)
+	checks := evidenceChecks("L3", committed, challenge, chainFacts)
 	byName := evidenceChecksByName(checks)
 
 	require.Equal(t, "pass", byName["provider_registered_on_chain"].Status)
 	require.Equal(t, "pass", byName["provider_bond_sufficient"].Status)
 	require.Equal(t, "not_evaluated", byName["provider_age_sufficient"].Status)
-	require.Equal(t, "not_evaluated", byName["lease_completion_sufficient"].Status)
-	require.Equal(t, uint64(10), byName["lease_completion_sufficient"].Details["total_leases"])
+	require.Equal(t, "pass", byName["lease_completion_sufficient"].Status)
+	require.Equal(t, uint64(100), byName["lease_completion_sufficient"].Details["total_leases"])
+	require.Equal(t, uint64(9800), byName["lease_completion_sufficient"].Details["completion_bps"])
+	require.Equal(t, uint32(9800), byName["lease_completion_sufficient"].Details["required_completion_bps"])
+	require.Equal(t, "1970-01-01T00:01:40Z", byName["lease_completion_sufficient"].Details["lease_stats_since"])
+	require.Equal(t, uint64(1), byName["lease_completion_sufficient"].Details["provider_fault_lease_closed_reason_unstable"])
+	require.Equal(t, uint64(1), byName["lease_completion_sufficient"].Details["provider_fault_lease_closed_reason_manifest_timeout"])
 	require.Equal(t, "pass", byName["snapshot_not_suspended"].Status)
 	require.Equal(t, "pass", byName["snapshot_hash_matches_chain"].Status)
 	require.Equal(t, "pass", byName["inventory_signature_valid"].Status)
@@ -474,16 +497,178 @@ func TestEvidenceChecksDoNotPassUnobservedFacts(t *testing.T) {
 		},
 	}
 
-	checks := evidenceChecks(committed, challenge, &chainFactsResult{})
+	checks := evidenceChecks("L3", committed, challenge, &chainFactsResult{})
 	byName := evidenceChecksByName(checks)
 
 	require.Equal(t, "fail", byName["provider_registered_on_chain"].Status)
 	require.Equal(t, "not_evaluated", byName["provider_bond_sufficient"].Status)
 	require.Equal(t, "not_evaluated", byName["lease_completion_sufficient"].Status)
-	require.Nil(t, byName["lease_completion_sufficient"].Details)
+	require.Equal(t, "L3", byName["lease_completion_sufficient"].Details["attested_tier"])
 	require.Equal(t, "not_evaluated", byName["snapshot_not_suspended"].Status)
 	require.Equal(t, "not_evaluated", byName["snapshot_hash_matches_chain"].Status)
 	require.Equal(t, "not_evaluated", byName["inventory_signature_valid"].Status)
+}
+
+func TestEvaluateLeaseCompletionAppliesTierPolicy(t *testing.T) {
+	tests := []struct {
+		name         string
+		tier         string
+		stats        marketv1.ProviderLeaseStats
+		paramsSeen   bool
+		params       verificationv1.Params
+		expected     string
+		completionBP uint64
+	}{
+		{
+			name: "L2 does not require lease history",
+			tier: "L2",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           10,
+				ProviderFaultedLeases: 10,
+				ProviderFaults: []marketv1.ProviderLeaseStatsByReason{{
+					Reason: marketv1.LeaseClosedReasonProvider,
+					Count:  10,
+				}},
+			},
+			expected: "not_applicable",
+		},
+		{
+			name: "L3 passes at threshold",
+			tier: "L3",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           100,
+				CompletedLeases:       98,
+				ProviderFaultedLeases: 2,
+				ProviderFaults: []marketv1.ProviderLeaseStatsByReason{{
+					Reason: marketv1.LeaseClosedReasonUnstable,
+					Count:  2,
+				}},
+			},
+			paramsSeen: true,
+			params: verificationv1.Params{
+				MinLeaseCompletionBpsL3:    9800,
+				MinLeasesForCompletionRate: 10,
+			},
+			expected:     "pass",
+			completionBP: 9800,
+		},
+		{
+			name: "L3 fails below threshold",
+			tier: "L3",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           100,
+				CompletedLeases:       97,
+				ProviderFaultedLeases: 3,
+				ProviderFaults: []marketv1.ProviderLeaseStatsByReason{{
+					Reason: marketv1.LeaseClosedReasonDecommissioned,
+					Count:  3,
+				}},
+			},
+			paramsSeen: true,
+			params: verificationv1.Params{
+				MinLeaseCompletionBpsL3:    9800,
+				MinLeasesForCompletionRate: 10,
+			},
+			expected:     "fail",
+			completionBP: 9700,
+		},
+		{
+			name: "L4 uses L4 threshold",
+			tier: "L4",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           100,
+				CompletedLeases:       98,
+				ProviderFaultedLeases: 2,
+				ProviderFaults: []marketv1.ProviderLeaseStatsByReason{{
+					Reason: marketv1.LeaseClosedReasonManifestTimeout,
+					Count:  2,
+				}},
+			},
+			paramsSeen: true,
+			params: verificationv1.Params{
+				MinLeaseCompletionBpsL3:    9700,
+				MinLeaseCompletionBpsL4:    9900,
+				MinLeasesForCompletionRate: 10,
+			},
+			expected:     "fail",
+			completionBP: 9800,
+		},
+		{
+			name: "small sample is skipped",
+			tier: "L3",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           9,
+				CompletedLeases:       8,
+				ProviderFaultedLeases: 1,
+				ProviderFaults: []marketv1.ProviderLeaseStatsByReason{{
+					Reason: marketv1.LeaseClosedReasonProvider,
+					Count:  1,
+				}},
+			},
+			paramsSeen: true,
+			params: verificationv1.Params{
+				MinLeaseCompletionBpsL3:    9800,
+				MinLeasesForCompletionRate: 10,
+			},
+			expected: "not_applicable",
+		},
+		{
+			name: "missing reason counts cannot qualify L3",
+			tier: "L3",
+			stats: marketv1.ProviderLeaseStats{
+				TotalLeases:           10,
+				CompletedLeases:       9,
+				ProviderFaultedLeases: 1,
+			},
+			paramsSeen: true,
+			params: verificationv1.Params{
+				MinLeaseCompletionBpsL3:    9000,
+				MinLeasesForCompletionRate: 10,
+			},
+			expected: "not_evaluated",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, details := evaluateLeaseCompletion(tc.tier, &chainFactsResult{
+				LeaseStatsObserved:         true,
+				LeaseStatsWindowObserved:   true,
+				LeaseStats:                 tc.stats,
+				VerificationParamsObserved: tc.paramsSeen,
+				VerificationParams:         tc.params,
+			})
+
+			require.Equal(t, tc.expected, status)
+			if tc.completionBP != 0 {
+				require.Equal(t, tc.completionBP, details["completion_bps"])
+			}
+		})
+	}
+}
+
+func TestLeaseStatsSinceUsesTierHistoryWindow(t *testing.T) {
+	blockTime := time.Date(2026, time.July, 21, 12, 0, 0, 0, time.UTC)
+	chainFacts := &chainFactsResult{
+		BlockTime:                  blockTime,
+		VerificationParamsObserved: true,
+		VerificationParams: verificationv1.Params{
+			CleanHistoryWindowL3: 90 * 24 * time.Hour,
+			CleanHistoryWindowL4: 180 * 24 * time.Hour,
+		},
+	}
+
+	sinceL3, observed := leaseStatsSince("L3", chainFacts)
+	require.True(t, observed)
+	require.Equal(t, blockTime.Add(-90*24*time.Hour), sinceL3)
+
+	sinceL4, observed := leaseStatsSince("L4", chainFacts)
+	require.True(t, observed)
+	require.Equal(t, blockTime.Add(-180*24*time.Hour), sinceL4)
+
+	sinceL2, observed := leaseStatsSince("L2", chainFacts)
+	require.True(t, observed)
+	require.True(t, sinceL2.IsZero())
 }
 
 func evidenceChecksByName(checks []EvidenceCheck) map[string]EvidenceCheck {
