@@ -65,8 +65,8 @@ func runSubmit(cmd *cobra.Command, cfg submitConfig) error {
 	if err != nil {
 		return err
 	}
-	if evidenceHasFailedCheck(evidence) {
-		return fmt.Errorf("attestation evidence contains a failed check")
+	if err := validateSubmitEvidenceChecks(evidence); err != nil {
+		return err
 	}
 
 	spec, err := buildSubmitCommandSpec(cfg, evidence, evidenceHash)
@@ -80,6 +80,28 @@ func runSubmit(cmd *cobra.Command, cfg submitConfig) error {
 	fmt.Fprintf(cmd.OutOrStdout(), "command=%s\n", shellCommand(spec.args))
 
 	return nil
+}
+
+func validateSubmitEvidenceChecks(evidence EvidenceDocument) error {
+	if failedCheck := firstFailedEvidenceCheck(evidence); failedCheck != "" {
+		return fmt.Errorf("attestation evidence contains a failed check %q", failedCheck)
+	}
+	if tierRank(evidence.AttestedTier) < tierRank("L3") {
+		return nil
+	}
+
+	for _, check := range evidence.Checks {
+		if check.Name != "lease_completion_sufficient" {
+			continue
+		}
+		if check.Status == "pass" || check.Status == "not_applicable" {
+			return nil
+		}
+
+		return fmt.Errorf("lease completion was not evaluated for %s attestation", evidence.AttestedTier)
+	}
+
+	return fmt.Errorf("lease completion evidence is required for %s attestation", evidence.AttestedTier)
 }
 
 func buildSubmitCommandSpec(cfg submitConfig, evidence EvidenceDocument, evidenceHash string) (txCommandSpec, error) {

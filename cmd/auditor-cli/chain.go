@@ -14,6 +14,7 @@ import (
 	gogogrpc "github.com/cosmos/gogoproto/grpc"
 	"google.golang.org/grpc"
 
+	marketv1 "pkg.akt.dev/go/node/market/v1"
 	marketv1beta5 "pkg.akt.dev/go/node/market/v1beta5"
 	providerv1beta4 "pkg.akt.dev/go/node/provider/v1beta4"
 	verificationv1 "pkg.akt.dev/go/node/verification/v1"
@@ -21,21 +22,24 @@ import (
 )
 
 type chainFactsResult struct {
-	BlockHeight            string
-	ProviderPubKey         cryptotypes.PubKey
-	ProviderPubKeyAddress  string
-	Facts                  map[string]any
-	Warnings               []string
-	ProviderRegistered     bool
-	ProviderBondObserved   bool
-	ProviderBondSufficient bool
-	SnapshotObserved       bool
-	SnapshotSuspended      bool
-	SnapshotHash           []byte
-	LeaseStatsObserved     bool
-	TotalLeases            uint64
-	CompletedLeases        uint64
-	ProviderFaultedLeases  uint64
+	BlockHeight                string
+	BlockTime                  time.Time
+	ProviderPubKey             cryptotypes.PubKey
+	ProviderPubKeyAddress      string
+	Facts                      map[string]any
+	Warnings                   []string
+	ProviderRegistered         bool
+	ProviderBondObserved       bool
+	ProviderBondSufficient     bool
+	SnapshotObserved           bool
+	SnapshotSuspended          bool
+	SnapshotHash               []byte
+	LeaseStatsObserved         bool
+	LeaseStatsWindowObserved   bool
+	LeaseStatsSince            time.Time
+	LeaseStats                 marketv1.ProviderLeaseStats
+	VerificationParamsObserved bool
+	VerificationParams         verificationv1.Params
 }
 
 func collectChainFacts(ctx context.Context, cfg collectConfig, provider string) (*chainFactsResult, error) {
@@ -67,6 +71,8 @@ func collectChainFacts(ctx context.Context, cfg collectConfig, provider string) 
 		result.Warnings = append(result.Warnings, "chain latest block query failed: "+err.Error())
 	} else if block := latestBlock.GetBlock(); block != nil {
 		result.BlockHeight = fmt.Sprintf("%d", block.Header.Height)
+		result.BlockTime = block.Header.Time.UTC()
+		result.Facts["block_time"] = result.BlockTime.Format(time.RFC3339Nano)
 	}
 
 	pubKey, err := queryAccountPubKey(ctx, conn, provider)
@@ -79,8 +85,8 @@ func collectChainFacts(ctx context.Context, cfg collectConfig, provider string) 
 	result.Facts["provider_pubkey_type"] = fmt.Sprintf("%T", pubKey)
 
 	queryProviderFacts(ctx, conn, provider, result)
-	queryMarketFacts(ctx, conn, provider, result)
 	queryVerificationFacts(ctx, conn, provider, result)
+	queryMarketFacts(ctx, conn, provider, cfg.attestedTier, result)
 
 	return result, nil
 }
@@ -122,9 +128,11 @@ func queryProviderFacts(ctx context.Context, conn gogogrpc.ClientConn, provider 
 	}
 }
 
-func queryMarketFacts(ctx context.Context, conn gogogrpc.ClientConn, provider string, result *chainFactsResult) {
+func queryMarketFacts(ctx context.Context, conn gogogrpc.ClientConn, provider, attestedTier string, result *chainFactsResult) {
+	since, windowObserved := leaseStatsSince(attestedTier, result)
 	stats, err := marketv1beta5.NewQueryClient(conn).ProviderLeaseStats(ctx, &marketv1beta5.QueryProviderLeaseStatsRequest{
 		Provider: provider,
+		Since:    since,
 	})
 	if err != nil {
 		result.Warnings = append(result.Warnings, "market ProviderLeaseStats query failed: "+err.Error())
@@ -133,18 +141,50 @@ func queryMarketFacts(ctx context.Context, conn gogogrpc.ClientConn, provider st
 
 	record := stats.GetStats()
 	result.LeaseStatsObserved = true
-	result.TotalLeases = record.GetTotalLeases()
-	result.CompletedLeases = record.GetCompletedLeases()
-	result.ProviderFaultedLeases = record.GetProviderFaultedLeases()
-	result.Facts["provider_lease_stats"] = map[string]any{
-		"total_leases":            result.TotalLeases,
-		"completed_leases":        result.CompletedLeases,
-		"provider_faulted_leases": result.ProviderFaultedLeases,
+	result.LeaseStatsWindowObserved = windowObserved
+	result.LeaseStatsSince = since
+	result.LeaseStats = record
+	leaseStatsFacts := map[string]any{
+		"stats": record,
 	}
+	if !since.IsZero() {
+		leaseStatsFacts["since"] = since.UTC().Format(time.RFC3339Nano)
+	}
+	result.Facts["provider_lease_stats"] = leaseStatsFacts
+}
+
+func leaseStatsSince(attestedTier string, result *chainFactsResult) (time.Time, bool) {
+	if tierRank(attestedTier) < tierRank("L3") {
+		return time.Time{}, true
+	}
+	if result == nil || !result.VerificationParamsObserved {
+		return time.Time{}, false
+	}
+
+	window := result.VerificationParams.GetCleanHistoryWindowL3()
+	if tierRank(attestedTier) >= tierRank("L4") {
+		window = result.VerificationParams.GetCleanHistoryWindowL4()
+	}
+	if window <= 0 {
+		return time.Time{}, true
+	}
+	if result.BlockTime.IsZero() {
+		return time.Time{}, false
+	}
+
+	return result.BlockTime.Add(-window), true
 }
 
 func queryVerificationFacts(ctx context.Context, conn gogogrpc.ClientConn, provider string, result *chainFactsResult) {
 	query := verificationv1.NewQueryClient(conn)
+	params, err := query.Params(ctx, &verificationv1.QueryParamsRequest{})
+	if err != nil {
+		result.Warnings = append(result.Warnings, "verification Params query failed: "+err.Error())
+	} else {
+		result.VerificationParamsObserved = true
+		result.VerificationParams = params.GetParams()
+		result.Facts["verification_params"] = result.VerificationParams
+	}
 
 	escrows, err := query.ProviderAuditEscrows(ctx, &verificationv1.QueryProviderAuditEscrowsRequest{
 		Provider: provider,

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,4 +82,57 @@ func TestVerifyCmdRejectsNonceMismatch(t *testing.T) {
 
 	err := root.Execute()
 	require.ErrorContains(t, err, "inventory nonce mismatch between evidence and "+nonceFile)
+}
+
+func TestVerifyCmdRejectsTamperedSignature(t *testing.T) {
+	dir, _ := writeSignedCollectedEvidenceArtifact(t, func(*EvidenceDocument) {})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotSigFile), []byte("tampered signature"), 0o644))
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"verify", dir})
+
+	err := root.Execute()
+	require.ErrorContains(t, err, snapshotSigFile+" mismatch")
+}
+
+func TestVerifyCmdRejectsCryptographicallyInvalidSignature(t *testing.T) {
+	dir, _ := writeSignedCollectedEvidenceArtifact(t, func(*EvidenceDocument) {})
+	tampered := []byte("tampered signature")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotSigFile), tampered, 0o644))
+
+	raw, err := os.ReadFile(filepath.Join(dir, collectionFile))
+	require.NoError(t, err)
+	var collection collectionArtifact
+	require.NoError(t, json.Unmarshal(raw, &collection))
+	collection.Signature = base64.StdEncoding.EncodeToString(tampered)
+	require.NoError(t, writeJSON(filepath.Join(dir, collectionFile), collection))
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"verify", dir})
+
+	err = root.Execute()
+	require.ErrorContains(t, err, "provider signature verification failed")
+}
+
+func TestVerifyCmdRequiresSignatureVerificationWhenEvidenceClaimsPass(t *testing.T) {
+	dir, _ := writeSignedCollectedEvidenceArtifact(t, func(*EvidenceDocument) {})
+	tampered := []byte("tampered signature")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, snapshotSigFile), tampered, 0o644))
+
+	raw, err := os.ReadFile(filepath.Join(dir, collectionFile))
+	require.NoError(t, err)
+	var collection collectionArtifact
+	require.NoError(t, json.Unmarshal(raw, &collection))
+	collection.Signature = base64.StdEncoding.EncodeToString(tampered)
+	collection.SignatureVerified = false
+	require.NoError(t, writeJSON(filepath.Join(dir, collectionFile), collection))
+
+	root := newRootCmd()
+	root.SetOut(&bytes.Buffer{})
+	root.SetArgs([]string{"verify", dir})
+
+	err = root.Execute()
+	require.ErrorContains(t, err, "provider signature verification failed")
 }

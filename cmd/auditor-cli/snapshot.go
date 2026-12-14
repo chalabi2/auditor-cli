@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 
 	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
@@ -118,4 +119,20 @@ func verifyProviderSignature(payload, signature []byte, pubKey cryptotypes.PubKe
 	}
 
 	return nil
+}
+
+func providerPubKeyType(pubKey cryptotypes.PubKey) string {
+	if pubKey == nil {
+		return ""
+	}
+
+	return fmt.Sprintf("%T", pubKey)
+}
+
+func providerPubKeyRef(pubKey cryptotypes.PubKey) string {
+	if pubKey == nil {
+		return ""
+	}
+
+	return base64.StdEncoding.EncodeToString(pubKey.Bytes())
 }
